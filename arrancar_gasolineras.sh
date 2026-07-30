@@ -1,4 +1,4 @@
-cd /home/ubuntu/apps/gasolineras_tracker
+cd /home/opc/apps/gasolineras_tracker
 
 # 1) Parar procesos anteriores
 kill "$(cat gasolineras_tracker.pid)" 2>/dev/null || true

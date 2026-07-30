@@ -43,7 +43,10 @@ def setup_xvfb():
             )
             time.sleep(3)  # Esperar a que Xvfb inicie
         except FileNotFoundError:
-            logger.warning("⚠️ xvfb no está instalado. Instálalo con: sudo apt-get install xvfb")
+            logger.warning(
+                "⚠️ xvfb no está instalado. Instálalo con: "
+                "sudo dnf install xorg-x11-server-Xvfb"
+            )
         except Exception as e:
             logger.error(f"❌ Error iniciando Xvfb: {e}")
     except subprocess.TimeoutExpired:
