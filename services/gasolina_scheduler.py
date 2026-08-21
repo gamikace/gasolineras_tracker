@@ -10,21 +10,19 @@ import random
 from logger import logger
 from config import IS_PROD, DEV_CHAT_ID, ADHOC_CHAT_ID
 from services.gasolina_scraper import (
-    fetch_spain_cheapest,
     fetch_zaragoza_cheapest,
     fetch_top_stations,
     format_combined_telegram,
     format_cheapest_x,
 )
 from publishers.telegram_publisher import send_telegram_photo, edit_or_resend_photo, schedule_delayed_pin, unpin_telegram_message
-from publishers.x_publisher import send_x_text_with_image, send_x_text
+from publishers.x_publisher import send_x_text
 from publishers.telegram_publisher import send_telegram_message
 from services.gasolina_db import init_db, insert_precios_top
 from services.gasolina_stats import obtener_estadisticas_periodo, formato_estadisticas_telegram
 
 STATE_FILE   = "data/gasolina_state.json"
 IMG_ZARAGOZA = "data/image_zaragoza.jpg"
-IMG_ESPAÑA   = "data/image_españa.jpg"
 MADRID_TZ    = pytz.timezone("Europe/Madrid")
 
 
@@ -118,31 +116,7 @@ async def run_gasolina_daily(ctx) -> None:
     state = _load_state()
     chat_id = ADHOC_CHAT_ID if IS_PROD else DEV_CHAT_ID
 
-    # ── 1. España → X con imagen ──────────────────────────────
-    for attempt in range(1, 4):
-        if _already_sent_today(state, "spain_x"):
-            break
-        try:
-            logger.info(f"[Gasolina/Daily] España - Intento {attempt}")
-            spain_data = await fetch_spain_cheapest()
-            if spain_data:
-                text_x = await format_cheapest_x(spain_data, "España")
-                if IS_PROD:
-                    await send_x_text_with_image(text_x, IMG_ESPAÑA)
-                else:
-                    logger.info(f"[Gasolina/DEV] X España:\n{text_x}")
-                _mark_sent(state, "spain_x")
-                _save_state(state)
-                break
-            else:
-                logger.warning("[Gasolina/Daily] No hay datos de España, no se envía nada hoy.")
-                break # Si no hay datos devueltos, no vale la pena reintentar, quizá el scraper falló al parsear pero no lanzó error.
-        except Exception as e:
-            logger.error(f"[Gasolina/Daily] Error España (Intento {attempt}): {e}")
-            if attempt < 3:
-                await asyncio.sleep(60 * 5) # 5 minutos de espera entre reintentos
-
-    # ── 2. Zaragoza → Telegram (con imagen) + X ───────────────
+    # ── Zaragoza → Telegram (con imagen) + X ──────────────────
     for attempt in range(1, 4):
         if _already_sent_today(state, "zgza_combined"):
             break

@@ -4,6 +4,8 @@ import re
 import requests
 from bs4 import BeautifulSoup
 from datetime import date
+from typing import Optional
+from urllib.parse import urljoin
 from logger import logger
 try:
     from twitter_text import parse_tweet
@@ -19,16 +21,26 @@ from services.x_selenium import optimize_recommendation_for_x
 UA = "mi-scraper/1.0 (contacto: tu_email@dominio)"
 
 # ── URLs ──────────────────────────────────────────────────────
-URL_SPAIN   = "https://preciocombustible.es/"
-URL_ZGZA    = "https://preciocombustible.es/zaragoza/zaragoza"
+URL_ZGZA    = "https://precioil.es/gasolineras-zaragoza"
 URLS_TOP    = {
-    "Family Energy": "https://preciocombustible.es/zaragoza/zaragoza/11519-family-energy",
-    "Bonarea":       "https://preciocombustible.es/zaragoza/zaragoza/13290-bonarea",
-    "CostCo":        "https://preciocombustible.es/zaragoza/zaragoza/16078-costco",
-    "GasExpress":    "https://preciocombustible.es/zaragoza/zaragoza/15376-gasexpress",
+    "Family Energy": "https://precioil.es/estaciones/estacion.php?id=11519",
+    "Bonarea":       "https://precioil.es/estaciones/estacion.php?id=13290",
+    "CostCo":        "https://precioil.es/estaciones/estacion.php?id=16078",
+    "GasExpress":    "https://precioil.es/estaciones/estacion.php?id=16494",
 }
 
 FUEL_ORDER = ["Gasolina 95 E5", "Gasolina 98 E5", "Gasoleo A", "Gasoleo Premium"]
+
+FUEL_ALIASES = {
+    "Gasolina 95": "Gasolina 95 E5",
+    "E5 95": "Gasolina 95 E5",
+    "Gasolina 98": "Gasolina 98 E5",
+    "E5 98": "Gasolina 98 E5",
+    "Diésel": "Gasoleo A",
+    "Diesel A": "Gasoleo A",
+    "Diésel +": "Gasoleo Premium",
+    "Diesel +": "Gasoleo Premium",
+}
 
 
 def _get_html(url: str) -> str:
@@ -70,36 +82,45 @@ def _find_top_winners(top_data: dict) -> dict[str, set[str]]:
 
     return winners
 
+def _normalize_price(raw: str) -> Optional[str]:
+    match = re.search(r"\d+[,.]\d{3}", raw.replace("\xa0", " "))
+    if not match:
+        return None
+    return match.group(0).replace(".", ",") + " €"
+
+
 def _parse_cheapest_block(html: str) -> dict[str, dict]:
     """
-    Parsea el bloque uk-grid con los precios más baratos por tipo.
+    Parsea las tarjetas de precios mínimos de Precioil.
     Devuelve {tipo: {precio, estacion, direccion, url}}
     """
     soup = BeautifulSoup(html, "html.parser")
     results = {}
 
-    for card in soup.select("div.cuadro-precios"):
+    for card in soup.select("article.fuel-card"):
         try:
-            tipo_el = card.select_one("h2.uk-h4, h2.uk-h2")
-            precio_el = card.select_one("[itemprop='price']") or card.select_one(".uk-h2")
-            estacion_el = card.select_one(".uk-text-large")
-            dir_el = card.select_one("span")
-            link_el = card.select_one("a[href]")
+            tipo_el = card.select_one(".fuel-card__title")
+            link_el = card.select_one("a.fuel-best[href]")
+            precio_el = link_el.select_one(".fuel-best__price") if link_el else None
+            estacion_el = link_el.select_one(".station-name") if link_el else None
+            dir_el = link_el.select_one(".station-address") if link_el else None
 
             if not tipo_el or not precio_el:
                 continue
 
-            tipo = tipo_el.get_text(strip=True)
-            raw  = precio_el.get("content") or precio_el.get_text(strip=True)
-            raw  = raw.replace("\xa0", "").replace("€", "").replace(" ", "").strip()
-            raw  = raw.replace(".", ",")
-            precio = raw + " €"
+            tipo = FUEL_ALIASES.get(tipo_el.get_text(" ", strip=True))
+            precio = _normalize_price(precio_el.get_text(" ", strip=True))
+            if not tipo or not precio:
+                continue
+
+            estacion = estacion_el.get_text(" ", strip=True) if estacion_el else ""
+            estacion = re.sub(r"^\d+\.\s*", "", estacion)
 
             results[tipo] = {
                 "precio": precio,
-                "estacion": estacion_el.get_text(strip=True) if estacion_el else "",
-                "direccion": dir_el.get_text(strip=True) if dir_el else "",
-                "url": "https://preciocombustible.es" + link_el["href"] if link_el else "",
+                "estacion": estacion,
+                "direccion": dir_el.get_text(" ", strip=True) if dir_el else "",
+                "url": urljoin("https://precioil.es", link_el["href"]) if link_el else "",
             }
         except Exception as e:
             logger.warning(f"[Scraper] Error parseando card (cheapest): {e}")
@@ -109,34 +130,28 @@ def _parse_cheapest_block(html: str) -> dict[str, dict]:
 
 def _parse_station_block(html: str) -> dict[str, str]:
     """
-    Parsea la página de una gasolinera concreta.
+    Parsea el listado de combustibles de una estación de Precioil.
     Devuelve {tipo: precio}
     """
     soup = BeautifulSoup(html, "html.parser")
     results = {}
 
-    for card in soup.select("div.cuadro-precios"):
+    for card in soup.select("#presubtabla article.flex-item"):
         try:
-            tipo_el = card.select_one("[itemprop='name'], h2.uk-h4")
-            precio_el = card.select_one("[itemprop='price'], .uk-h2")
+            tipo_el = card.select_one(".header")
+            precio_el = card.select_one(".data")
             if not tipo_el or not precio_el:
                 continue
-            tipo = tipo_el.get_text(strip=True)
-            raw  = precio_el.get("content") or precio_el.get_text(strip=True)
-            raw  = raw.replace("\xa0", "").replace("€", "").replace(" ", "").strip()
-            raw  = raw.replace(".", ",")
-            precio = raw + " €"
+            tipo = FUEL_ALIASES.get(tipo_el.get_text(" ", strip=True))
+            precio = _normalize_price(precio_el.get_text("", strip=True))
+            if not tipo or not precio:
+                continue
             results[tipo] = precio
         except Exception as e:
             logger.warning(f"[Scraper] Error parseando card (station): {e}")
             continue
 
     return results
-
-async def fetch_spain_cheapest() -> dict[str, dict]:
-    """Precios más baratos a nivel España."""
-    html = await asyncio.to_thread(_get_html, URL_SPAIN)
-    return _parse_cheapest_block(html)
 
 async def fetch_zaragoza_cheapest() -> dict[str, dict]:
     """Precios más baratos en Zaragoza ciudad."""
