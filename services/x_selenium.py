@@ -6,9 +6,9 @@ from selenium import webdriver
 from selenium.webdriver.firefox.service import Service
 from selenium.webdriver.firefox.options import Options
 from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
-from io import BytesIO
 import json
 import time
 import os
@@ -306,6 +306,7 @@ def post_to_x(text: str, image_bytes: bytes = None, headless: bool = True) -> bo
     try:     
         # Configurar Firefox
         options = Options()
+        options.page_load_strategy = "eager"
         options.add_argument("--no-sandbox")
         options.add_argument("--disable-dev-shm-usage")
         options.add_argument("--window-size=1920,1080")
@@ -314,6 +315,7 @@ def post_to_x(text: str, image_bytes: bytes = None, headless: bool = True) -> bo
         
         service = Service(GECKODRIVER_PATH)
         driver = webdriver.Firefox(service=service, options=options)
+        driver.set_page_load_timeout(45)
         wait = WebDriverWait(driver, 30)
         
         # 1️⃣ Abrir X
@@ -354,40 +356,27 @@ def post_to_x(text: str, image_bytes: bytes = None, headless: bool = True) -> bo
             pass
         
         # 4️⃣ Detectar textarea del composer
-        composer_selectors = [
-            "div[data-testid='tweetTextarea_0']",
-            "div[data-testid='tweetTextarea_1']",
-            "div[role='textbox'][data-testid*='tweetTextarea']",
-            "div[role='textbox'][contenteditable='true']",
-        ]
-
-        tweet_box = None
-        for selector in composer_selectors:
-            try:
-                tweet_box = WebDriverWait(driver, 8).until(
-                    EC.presence_of_element_located((By.CSS_SELECTOR, selector))
-                )
-                break
-            except TimeoutException:
-                logger.debug("[X] Composer no encontrado con selector: %s", selector)
-
-        if tweet_box is None:
-            logger.warning("[X] ⚠️ No aparece composer en /home, probando /compose/post...")
+        legacy_editor = "[data-testid='tweetTextarea_0'][contenteditable='true']"
+        editor = (
+            f':is({legacy_editor}, form textarea[aria-label="¿Qué está pasando?"], '
+            'form textarea[aria-label="What is happening?!"])'
+        )
+        try:
+            tweet_box = wait.until(
+                EC.visibility_of_element_located((By.CSS_SELECTOR, editor))
+            )
+        except TimeoutException:
             driver.get("https://x.com/compose/post")
-            time.sleep(3)
+            tweet_box = wait.until(EC.visibility_of_element_located((
+                By.CSS_SELECTOR,
+                f"[role='dialog'] {editor}",
+            )))
 
-            for selector in composer_selectors:
-                try:
-                    tweet_box = WebDriverWait(driver, 8).until(
-                        EC.presence_of_element_located((By.CSS_SELECTOR, selector))
-                    )
-                    break
-                except TimeoutException:
-                    logger.debug("[X] Composer no encontrado en /compose/post con selector: %s", selector)
+        uses_textarea = tweet_box.tag_name == "textarea"
+        scope = tweet_box.find_element(By.XPATH, "./ancestor::form[1]") if uses_textarea else driver
+        if tweet_box.get_property("value" if uses_textarea else "textContent").strip():
+            raise ValueError("El editor de X ya contiene un borrador")
 
-        if tweet_box is None:
-            raise TimeoutException("No se encontró el composer de X en /home ni /compose/post")
-        
         # Scroll y click
         driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", tweet_box)
         time.sleep(1)
@@ -396,6 +385,8 @@ def post_to_x(text: str, image_bytes: bytes = None, headless: bool = True) -> bo
         
         # Enviar texto
         tweet_box.send_keys(text)
+        # Cerrar las sugerencias del último hashtag antes de adjuntar y publicar.
+        tweet_box.send_keys(Keys.ESCAPE)
         
         # 5️⃣ Subir imagen si existe
         if image_bytes:
@@ -412,49 +403,15 @@ def post_to_x(text: str, image_bytes: bytes = None, headless: bool = True) -> bo
                         
             try:
                 # Esperar a que el input esté presente
-                file_input = wait.until(
-                    EC.presence_of_element_located(
-                        (By.CSS_SELECTOR, "input[data-testid='fileInput']")
-                    )
-                )
-                
-                # ✅ CAMBIO 2: NO manipular visibilidad, enviar directamente
-                # X permite send_keys sin hacer el input visible
+                file_selector = "input[type='file']" if uses_textarea else "input[data-testid='fileInput']"
+                file_input = wait.until(lambda _: next(iter(scope.find_elements(By.CSS_SELECTOR, file_selector)), None))
                 file_input.send_keys(temp_image_path)
-                
-                # ✅ CAMBIO 3: Esperar más tiempo y buscar el botón "Eliminar contenido multimedia"
-                wait_upload = WebDriverWait(driver, 30)
-                
-                # Buscar el botón de eliminar que aparece cuando la imagen está cargada
-                try:
-                    wait_upload.until(
-                        EC.presence_of_element_located(
-                            (By.CSS_SELECTOR, "button[aria-label*='Eliminar contenido multimedia'], button[aria-label*='Remove media']")
-                        )
-                    )
-                    
-                except TimeoutException:
-                    # Fallback: buscar por el contenedor de la imagen
-                    logger.warning("[X] ⚠️ No se encontró botón 'Eliminar', buscando preview...")
-                    try:
-                        # Buscar el preview de la imagen
-                        wait_upload.until(
-                            EC.presence_of_element_located(
-                                (By.CSS_SELECTOR, "div[data-testid='attachments'] img")
-                            )
-                        )
-                    except TimeoutException:
-                        logger.error("[X] ❌ Timeout: la imagen no se cargó en 30s")
-                        
-                        # Guardar HTML para debug
-                        debug_html_path = f"x_upload_timeout_{int(time.time())}.html"
-                        with open(debug_html_path, "w", encoding="utf-8") as f:
-                            f.write(driver.page_source)
-                        logger.error(f"[X] 🔍 HTML guardado para análisis: {debug_html_path}")
-                        
-                        # Continuar de todas formas (puede que se haya cargado)
-                        logger.warning("[X] ⚠️ Continuando sin confirmación visual...")
-                
+                wait.until(lambda _: any(element.is_displayed() for element in scope.find_elements(
+                    By.CSS_SELECTOR,
+                    "[data-testid='attachments'] img, img[src^='blob:'], "
+                    "button[aria-label*='Eliminar contenido multimedia'], button[aria-label*='Remove media']",
+                )))
+
                 # Espera adicional para que la UI se estabilice
                 time.sleep(2)
                 
@@ -466,18 +423,25 @@ def post_to_x(text: str, image_bytes: bytes = None, headless: bool = True) -> bo
                 return False
 
         # 6️⃣ Publicar
-        post_btn = wait.until(
-            EC.element_to_be_clickable(
-                (By.CSS_SELECTOR, "[data-testid='tweetButtonInline']")
+        if uses_textarea:
+            post_button = (
+                By.XPATH,
+                ".//button[normalize-space(.)='Post' or normalize-space(.)='Publicar' or normalize-space(.)='Postear']",
             )
-        )
-        
-        # Scroll al botón y click con JS
-        driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", post_btn)
-        time.sleep(0.5)
-        driver.execute_script("arguments[0].click();", post_btn)
-                
-        time.sleep(3)
+        else:
+            post_button = (By.CSS_SELECTOR, "[data-testid='tweetButtonInline'], [data-testid='tweetButton']")
+
+        def ready_button(_):
+            return next((button for button in scope.find_elements(*post_button)
+                         if button.is_displayed() and button.is_enabled()), None)
+
+        post_btn = wait.until(ready_button)
+        post_btn.click()
+
+        # El editor se vacía o se cierra cuando X acepta el envío.
+        wait.until(lambda _: EC.staleness_of(tweet_box)(driver) or not (
+            tweet_box.get_property("value" if uses_textarea else "textContent") or ""
+        ).strip())
         return True
         
     except Exception as e:
